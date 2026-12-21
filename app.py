@@ -1,7 +1,8 @@
 from flask import Flask, request, jsonify, render_template_string
 import requests
 from bs4 import BeautifulSoup
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
+from html import unescape
 import re
 
 app = Flask(__name__)
@@ -15,60 +16,101 @@ HEADERS = {
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
 }
 
-def normalize_url(base_url, value):
-    if not value:
-        return None
-    value = value.strip()
-    if not value or value.startswith(("javascript:", "mailto:", "tel:", "data:", "blob:", "#")):
-        return None
+URL_ATTRIBUTES = {
+    "href", "src", "action", "formaction", "poster", "data", "cite",
+    "background", "longdesc", "manifest", "profile", "usemap",
+    "xlink:href", "icon", "codebase", "archive", "classid",
+    "itemid", "ping"
+}
+SKIP_PREFIXES = ("javascript:", "mailto:", "tel:", "data:", "blob:", "about:", "#")
+ABSOLUTE_URL_RE = re.compile(r"""https?://[^\s"'<>\\]+""", re.IGNORECASE)
+CSS_URL_RE = re.compile(r"""url\(\s*(['"]?)(.*?)\1\s*\)""", re.IGNORECASE | re.DOTALL)
+
+def clean_candidate(value):
+    value = unescape(str(value)).strip().strip("\"'")
+    value = value.replace(r"\/", "/")
+    value = re.sub(r"\\u002[fF]", "/", value)
+    value = re.sub(r"\\x2[fF]", "/", value)
+    return value.strip().rstrip(".,;:!?)\]}")
+
+def add_url(found, base_url, candidate):
+    candidate = clean_candidate(candidate)
+    if not candidate or candidate.lower().startswith(SKIP_PREFIXES):
+        return
     try:
-        return urljoin(base_url, value)
-    except Exception:
-        return None
+        resolved = urljoin(base_url, candidate)
+        parsed = urlsplit(resolved)
+        if parsed.scheme.lower() in ("http", "https") and parsed.netloc:
+            found.add(resolved)
+    except (TypeError, ValueError):
+        pass
 
 def extract_urls(page_url, html):
-    soup = BeautifulSoup(html, "html.parser")
-    urls = set()
-    attributes = [
-        ("a", "href"), ("link", "href"), ("script", "src"),
-        ("img", "src"), ("video", "src"), ("audio", "src"),
-        ("source", "src"), ("iframe", "src"), ("embed", "src"),
-        ("object", "data"), ("form", "action"), ("track", "src"),
-        ("input", "src"),
-    ]
-    for tag_name, attribute in attributes:
-        for tag in soup.find_all(tag_name):
-            value = tag.get(attribute)
-            if value:
-                found = normalize_url(page_url, value)
-                if found and found.startswith(("http://", "https://")):
-                    urls.add(found)
+    soup = BeautifulSoup(html or "", "html.parser")
+    found = set()
 
-    for tag in soup.find_all(attrs={"srcset": True}):
-        for item in tag.get("srcset", "").split(","):
-            item = item.strip()
-            if item:
-                found = normalize_url(page_url, item.split()[0])
-                if found and found.startswith(("http://", "https://")):
-                    urls.add(found)
+    # Respect a document-level <base href> when resolving relative URLs.
+    base_url = page_url
+    base_tag = soup.find("base", href=True)
+    if base_tag:
+        try:
+            base_url = urljoin(page_url, base_tag.get("href", ""))
+        except Exception:
+            pass
 
+    # Scan every element, not just a fixed list of tag names.
     for tag in soup.find_all(True):
-        for attribute, value in tag.attrs.items():
-            if not attribute.startswith("data-") or not isinstance(value, str):
-                continue
-            found = normalize_url(page_url, value)
-            if found and found.startswith(("http://", "https://")):
-                urls.add(found)
-            for match in re.findall(r'https?://[^\s"\'<>]+', value):
-                match = match.rstrip("),]}")
-                if match.startswith(("http://", "https://")):
-                    urls.add(match)
+        for attr, raw_value in tag.attrs.items():
+            attr = str(attr).lower()
+            values = raw_value if isinstance(raw_value, list) else [raw_value]
 
-    for match in re.findall(r'https?://[^\s"\'<>\\]+', html):
-        match = match.rstrip("),];}")
-        if match.startswith(("http://", "https://")):
-            urls.add(match)
-    return sorted(urls)
+            for raw in values:
+                if not isinstance(raw, str):
+                    continue
+                value = raw.strip()
+                if not value:
+                    continue
+
+                # URL-bearing attributes on any HTML/SVG element.
+                if attr in URL_ATTRIBUTES or attr.startswith("data-"):
+                    add_url(found, base_url, value)
+
+                # Responsive image/video source lists.
+                if attr in ("srcset", "imagesrcset"):
+                    for item in value.split(","):
+                        candidate = item.strip().split()
+                        if candidate:
+                            add_url(found, base_url, candidate[0])
+
+                # URLs inside inline CSS.
+                if attr == "style":
+                    for match in CSS_URL_RE.findall(value):
+                        add_url(found, base_url, match[1])
+
+                # Absolute URLs embedded in any attribute value.
+                for match in ABSOLUTE_URL_RE.findall(value):
+                    add_url(found, base_url, match)
+
+        # Open Graph, Twitter and other metadata often store URLs in content.
+        if tag.name.lower() == "meta":
+            key = (tag.get("property") or tag.get("name") or "").lower()
+            if any(part in key for part in ("image", "url", "video", "audio")):
+                content = tag.get("content")
+                if content:
+                    add_url(found, base_url, content)
+
+    # Scan raw HTML/JavaScript/CSS for absolute URLs and CSS url(...) values.
+    source = unescape(html or "").replace(r"\/", "/")
+    source = re.sub(r"\\u002[fF]", "/", source)
+    source = re.sub(r"\\x2[fF]", "/", source)
+
+    for match in ABSOLUTE_URL_RE.findall(source):
+        add_url(found, base_url, match)
+
+    for match in CSS_URL_RE.findall(source):
+        add_url(found, base_url, match[1])
+
+    return sorted(found)
 
 @app.get("/")
 def home():
