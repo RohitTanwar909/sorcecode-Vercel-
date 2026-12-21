@@ -152,24 +152,30 @@ def api_extract():
     if not url.startswith(("http://", "https://")):
         return jsonify({"success": False, "error": "URL must start with http:// or https://"}), 400
     try:
-        response = requests.get(url, headers=HEADERS, timeout=30, allow_redirects=True)
-        response.raise_for_status()
-        html = response.text
-        urls = extract_urls(response.url, html)
-        return jsonify({
-            "success": True,
-            "requested_url": url,
-            "final_url": response.url,
-            "status_code": response.status_code,
-            "content_type": response.headers.get("content-type", ""),
-            "source_size": len(html),
-            "count": len(urls),
-            "urls": urls
-        })
+        # Use the known-working extractor as the fetch backend. It receives
+        # the target URL and returns the complete extraction JSON.
+        upstream = requests.get(
+            "http://supabase-sorce-qdlqy0-838649-80-225-241-163.sslip.io/api/extract",
+            params={"url": url},
+            headers=HEADERS,
+            timeout=65
+        )
+        try:
+            payload = upstream.json()
+        except ValueError:
+            return jsonify({
+                "success": False,
+                "error": "Extractor backend returned invalid JSON",
+                "backend_status": upstream.status_code
+            }), 502
+
+        if not upstream.ok:
+            return jsonify(payload), upstream.status_code if upstream.status_code < 500 else 502
+        return jsonify(payload), upstream.status_code
     except requests.exceptions.Timeout:
-        return jsonify({"success": False, "error": "Request timed out"}), 504
+        return jsonify({"success": False, "error": "Extractor backend timed out"}), 504
     except requests.exceptions.RequestException as exc:
-        return jsonify({"success": False, "error": str(exc)}), 502
+        return jsonify({"success": False, "error": f"Extractor backend request failed: {exc}"}), 502
     except Exception as exc:
         return jsonify({"success": False, "error": str(exc)}), 500
 
